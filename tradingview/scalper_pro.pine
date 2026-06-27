@@ -1,0 +1,215 @@
+//@version=5
+// =============================================================================
+//  Scalper Pro  —  Velas 20pts + OR + H/L por sesión + POC + VWAP + FVG
+// -----------------------------------------------------------------------------
+//  Indicador pensado para temporalidad de 1 minuto.
+//  - Resalta las velas que se mueven más de X puntos (por defecto 20).
+//  - Marca el Opening Range (OR) de cada sesión.
+//  - Dibuja las zonas High y Low de cada sesión (sección).
+//  - Calcula el POC (Point of Control) y el VWAP por sesión.
+//  - Detecta y dibuja los Fair Value Gaps (FVG).
+//
+//  "Sección" = cada sesión configurable (por defecto la sesión RTH 09:30-16:00
+//  de Nueva York). Todo se reinicia al comenzar una nueva sesión, de modo que
+//  cada sección tiene su propio OR, High/Low, POC y VWAP.
+// =============================================================================
+indicator("Scalper Pro — 20pts + OR + H/L + POC + VWAP + FVG",
+     overlay              = true,
+     max_boxes_count      = 500,
+     max_lines_count      = 500,
+     max_labels_count     = 500)
+
+// ============================ ENTRADAS / INPUTS ==============================
+
+// --- Sesión (sección) -------------------------------------------------------
+grpSes   = "Sesión / Sección"
+useSes   = input.bool(true,  "Limitar a una sesión",                group = grpSes)
+sesStr   = input.session("0930-1600", "Horario de la sesión",       group = grpSes)
+tzStr    = input.string("America/New_York", "Zona horaria",         group = grpSes,
+     options = ["America/New_York","America/Chicago","America/Mexico_City",
+                "Europe/Madrid","Europe/London","UTC"])
+
+// --- Velas grandes (movimiento > X puntos) ----------------------------------
+grpBig   = "Velas grandes (movimiento)"
+bigPts   = input.float(20.0, "Movimiento mínimo (puntos)", minval = 0.0, group = grpBig)
+bigMode  = input.string("Rango (High-Low)", "Medir por", group = grpBig,
+     options = ["Rango (High-Low)","Cuerpo (Open-Close)"])
+bigUpCol = input.color(color.new(color.lime,  0), "Color vela alcista", group = grpBig)
+bigDnCol = input.color(color.new(color.red,   0), "Color vela bajista", group = grpBig)
+bigLabel = input.bool(true, "Mostrar etiqueta con los puntos",   group = grpBig)
+
+// --- Opening Range ----------------------------------------------------------
+grpOR    = "Opening Range (OR)"
+showOR   = input.bool(true, "Mostrar OR",                         group = grpOR)
+orMin    = input.int(15, "Duración del OR (minutos)", minval = 1, group = grpOR)
+orCol    = input.color(color.new(color.orange, 0), "Color OR",   group = grpOR)
+
+// --- High / Low de sesión ---------------------------------------------------
+grpHL    = "High / Low de sesión"
+showHL   = input.bool(true, "Mostrar High/Low de sesión", group = grpHL)
+hlCol    = input.color(color.new(color.blue, 0), "Color High/Low", group = grpHL)
+
+// --- VWAP -------------------------------------------------------------------
+grpVW    = "VWAP por sesión"
+showVW   = input.bool(true, "Mostrar VWAP",               group = grpVW)
+vwCol    = input.color(color.new(color.fuchsia, 0), "Color VWAP", group = grpVW)
+
+// --- POC --------------------------------------------------------------------
+grpPOC   = "POC por sesión"
+showPOC  = input.bool(true, "Mostrar POC",                group = grpPOC)
+pocBin   = input.float(1.0, "Tamaño de bin del POC (puntos)", minval = 0.01, group = grpPOC)
+pocCol   = input.color(color.new(color.yellow, 0), "Color POC", group = grpPOC)
+
+// --- FVG --------------------------------------------------------------------
+grpFVG   = "Fair Value Gaps (FVG)"
+showFVG  = input.bool(true, "Mostrar FVG",                group = grpFVG)
+fvgExt   = input.int(20, "Extender FVG (barras)", minval = 0, group = grpFVG)
+fvgBull  = input.color(color.new(color.teal, 80), "Color FVG alcista", group = grpFVG)
+fvgBear  = input.color(color.new(color.maroon, 80), "Color FVG bajista", group = grpFVG)
+fvgDel   = input.bool(true, "Eliminar FVG cuando se rellena", group = grpFVG)
+
+// ============================ LÓGICA DE SESIÓN ===============================
+// Detecta si la barra pertenece a la sesión y cuándo empieza una nueva sección.
+inSes    = not na(time(timeframe.period, sesStr, tzStr))
+active   = useSes ? inSes : true
+newSec   = useSes ? (inSes and not inSes[1]) : (ta.change(time("D", tzStr)) != 0)
+
+// ======================= VELAS GRANDES (> X PUNTOS) ==========================
+move   = bigMode == "Cuerpo (Open-Close)" ? math.abs(close - open) : (high - low)
+isBig  = move >= bigPts and bigPts > 0
+isUp   = close >= open
+barcolor(isBig ? (isUp ? bigUpCol : bigDnCol) : na, title = "Velas grandes")
+
+if isBig and bigLabel
+    label.new(bar_index, isUp ? high : low,
+         text  = str.tostring(move, format.mintick),
+         style = isUp ? label.style_label_down : label.style_label_up,
+         color = isUp ? bigUpCol : bigDnCol,
+         textcolor = color.white, size = size.tiny)
+
+alertcondition(isBig, "Vela grande", "Vela con movimiento mayor al umbral configurado")
+
+// =========================== OPENING RANGE (OR) ==============================
+var int   secStart = na
+var float orH      = na
+var float orL      = na
+var box   orBox    = na
+
+if showOR and active
+    if newSec
+        secStart := time
+        orH      := high
+        orL      := low
+        orBox    := box.new(bar_index, orH, bar_index, orL,
+             border_color = orCol, bgcolor = color.new(orCol, 85), border_width = 1)
+    inOR = not na(secStart) and (time - secStart) < orMin * 60 * 1000
+    if inOR and not na(orBox)
+        orH := math.max(orH, high)
+        orL := math.min(orL, low)
+        box.set_top(orBox, orH)
+        box.set_bottom(orBox, orL)
+    if not na(orBox)
+        box.set_right(orBox, bar_index)
+
+// ======================== HIGH / LOW DE SESIÓN ===============================
+var float sH = na
+var float sL = na
+if active
+    if newSec or na(sH)
+        sH := high
+        sL := low
+    else
+        sH := math.max(sH, high)
+        sL := math.min(sL, low)
+
+plot(showHL and active ? sH : na, "High de sesión", color = hlCol, style = plot.style_stepline)
+plot(showHL and active ? sL : na, "Low de sesión",  color = hlCol, style = plot.style_stepline)
+
+// ============================== VWAP POR SESIÓN ==============================
+var float cumPV = na
+var float cumV  = na
+if active
+    if newSec or na(cumV)
+        cumPV := 0.0
+        cumV  := 0.0
+    cumPV := cumPV + hlc3 * volume
+    cumV  := cumV  + volume
+vwapVal = active and cumV > 0 ? cumPV / cumV : na
+plot(showVW ? vwapVal : na, "VWAP", color = vwCol, linewidth = 2)
+
+// ============================== POC POR SESIÓN ===============================
+// Perfil de volumen por sesión: se reparte el volumen de cada vela entre los
+// "bins" de precio que cubre (High-Low) y el POC es el bin con más volumen.
+var map<float, float> vp = map.new<float, float>()
+var float pocPrice = na
+
+if showPOC and active
+    if newSec
+        map.clear(vp)
+        pocPrice := na
+    int loB = int(math.floor(low  / pocBin))
+    int hiB = int(math.floor(high / pocBin))
+    int n   = hiB - loB + 1
+    if n >= 1 and n <= 1000
+        float volEach = volume / n
+        for b = loB to hiB
+            float k   = b * pocBin
+            float cur = map.get(vp, k)
+            map.put(vp, k, (na(cur) ? 0.0 : cur) + volEach)
+    // Busca el bin con mayor volumen acumulado.
+    float bestV = 0.0
+    float bestP = na
+    keys = map.keys(vp)
+    for i = 0 to array.size(keys) - 1
+        float k = array.get(keys, i)
+        float v = map.get(vp, k)
+        if v > bestV
+            bestV := v
+            bestP := k
+    pocPrice := na(bestP) ? na : bestP + pocBin / 2
+
+plot(showPOC and active ? pocPrice : na, "POC", color = pocCol,
+     style = plot.style_stepline, linewidth = 2)
+
+// ============================ FAIR VALUE GAPS (FVG) ==========================
+var box[]   fvgBox  = array.new<box>()
+var float[] fvgTop  = array.new<float>()
+var float[] fvgBot  = array.new<float>()
+var bool[]  fvgBull = array.new<bool>()
+
+if showFVG and barstate.isconfirmed
+    // FVG alcista: la mecha de hace 2 velas (high[2]) queda por debajo del low actual.
+    if low > high[2]
+        b = box.new(bar_index[2], low, bar_index + fvgExt, high[2],
+             border_color = color.new(fvgBull, 40), bgcolor = fvgBull, border_width = 1)
+        array.push(fvgBox, b)
+        array.push(fvgTop, low)
+        array.push(fvgBot, high[2])
+        array.push(fvgBull, true)
+    // FVG bajista: el low de hace 2 velas (low[2]) queda por encima del high actual.
+    if high < low[2]
+        b = box.new(bar_index[2], low[2], bar_index + fvgExt, high,
+             border_color = color.new(fvgBear, 40), bgcolor = fvgBear, border_width = 1)
+        array.push(fvgBox, b)
+        array.push(fvgTop, low[2])
+        array.push(fvgBot, high)
+        array.push(fvgBull, false)
+
+// Mantiene, extiende y limpia los FVG existentes.
+if showFVG and array.size(fvgBox) > 0
+    for i = array.size(fvgBox) - 1 to 0
+        bx   = array.get(fvgBox, i)
+        topV = array.get(fvgTop, i)
+        botV = array.get(fvgBot, i)
+        bull = array.get(fvgBull, i)
+        box.set_right(bx, bar_index + fvgExt)
+        bool filled = bull ? (low <= botV) : (high >= topV)
+        if filled and fvgDel
+            box.delete(bx)
+            array.remove(fvgBox, i)
+            array.remove(fvgTop, i)
+            array.remove(fvgBot, i)
+            array.remove(fvgBull, i)
+
+alertcondition(showFVG and barstate.isconfirmed and (low > high[2] or high < low[2]),
+     "Nuevo FVG", "Se ha formado un nuevo Fair Value Gap")
